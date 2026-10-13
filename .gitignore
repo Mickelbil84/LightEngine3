@@ -6,6 +6,7 @@ docs/html
 .vscode/
 .DS_Store
 .VSCodeCounter/
+build-ninja/
 
 
 # After long consideration, it would be best to not track *.dat files as they can be easily reproduced from resources
