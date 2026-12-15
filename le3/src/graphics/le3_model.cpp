@@ -71,13 +71,33 @@ void LE3Model<LE3VertexType>::update(float deltaTime) {
 template<typename LE3VertexType>
 void LE3Model<LE3VertexType>::draw(LE3ShaderPtr shaderOverride) {
     if (m_pMesh.expired()) return;
-    if (m_pMaterial.lock()) m_pMaterial.lock()->apply();
-    if (m_pMaterial.lock() && !shaderOverride.lock()) {
-        shaderOverride = m_pMaterial.lock()->shader;
-        // if (shaderOverride.expired()) {
-        //     shaderOverride = LE3GetAssetManager().getErrorShader(); // In case of missing shader
-        //     shaderOverride.lock()->use();
-        // }
+    auto mesh = m_pMesh.lock();
+    if (!mesh) return;
+
+    // Color pass only. Shadow, depth, object-id and selection passes pass a shader
+    // override and keep drawing the whole buffer with the assigned material.
+    bool drawPerMaterial = false;
+    if (!shaderOverride.lock()) {
+        const auto& groups = mesh->getMaterialGroups();
+        if (groups.size() > 1) {
+            drawPerMaterial = true;
+        } else if (groups.size() == 1 && !groups[0].materialName.empty() &&
+            LE3GetAssetManager().hasMaterial(groups[0].materialName)) {
+            auto named = LE3GetAssetManager().getMaterial(groups[0].materialName).lock();
+            auto assigned = m_pMaterial.lock();
+            if (named && named.get() != assigned.get()) drawPerMaterial = true;
+        }
+    }
+
+    if (!drawPerMaterial) {
+        if (m_pMaterial.lock()) m_pMaterial.lock()->apply();
+        if (m_pMaterial.lock() && !shaderOverride.lock()) {
+            shaderOverride = m_pMaterial.lock()->shader;
+            // if (shaderOverride.expired()) {
+            //     shaderOverride = LE3GetAssetManager().getErrorShader(); // In case of missing shader
+            //     shaderOverride.lock()->use();
+            // }
+        }
     }
 
     // Update animation, if applicable
@@ -99,12 +119,52 @@ void LE3Model<LE3VertexType>::draw(LE3ShaderPtr shaderOverride) {
     }
     else for (int idx = 0; idx < m_pMesh.lock()->getSkeleton().m_bones.size(); idx++)
         boneMatrices.push_back(glm::mat4(1.f));
-    for (int idx = 0; idx < boneMatrices.size(); idx++)
-        shaderOverride.lock()->uniform(fmt::format("boneMatrices[{}]", idx), boneMatrices[idx]);
-    
-    shaderOverride.lock()->uniform("bIsSkeletal", (uint32_t)(shouldAnimate));
-    if (m_pMesh.lock()) m_pMesh.lock()->draw();
-    shaderOverride.lock()->uniform("bIsSkeletal", (uint32_t)false);
+
+    auto uploadSkeleton = [&](const std::shared_ptr<LE3Shader>& shader) {
+        for (int idx = 0; idx < (int)boneMatrices.size(); idx++)
+            shader->uniform(fmt::format("boneMatrices[{}]", idx), boneMatrices[idx]);
+        shader->uniform("bIsSkeletal", (uint32_t)(shouldAnimate));
+    };
+
+    if (!drawPerMaterial) {
+        uploadSkeleton(shaderOverride.lock());
+        mesh->draw();
+        shaderOverride.lock()->uniform("bIsSkeletal", (uint32_t)false);
+    } else {
+        // Draw queue already bound the assigned material's shader and uploaded model / objectID.
+        std::shared_ptr<LE3Shader> bound;
+        if (m_pMaterial.lock()) bound = m_pMaterial.lock()->shader.lock();
+        bool skeletonUploaded = false;
+        const auto& groups = mesh->getMaterialGroups();
+        for (size_t groupIdx = 0; groupIdx < groups.size(); ++groupIdx) {
+            std::shared_ptr<LE3Material> material = m_pMaterial.lock();
+            const std::string& materialName = groups[groupIdx].materialName;
+            if (!materialName.empty() && LE3GetAssetManager().hasMaterial(materialName)) {
+                auto named = LE3GetAssetManager().getMaterial(materialName).lock();
+                if (named && named->shader.lock()) material = named;
+            }
+            if (!material) continue;
+            std::shared_ptr<LE3Shader> shader = material->shader.lock();
+            if (!shader) continue;
+
+            const bool shaderChanged = !bound || bound.get() != shader.get();
+            if (shaderChanged || !skeletonUploaded) {
+                if (shaderChanged) {
+                    // glUniform writes the program that is currently bound.
+                    if (bound && skeletonUploaded) bound->uniform("bIsSkeletal", (uint32_t)false);
+                    shader->use();
+                    shader->uniform("model", getWorldMatrix());
+                    shader->uniform("objectID", getDrawID());
+                    bound = shader;
+                }
+                uploadSkeleton(shader);
+                skeletonUploaded = true;
+            }
+            material->apply();
+            mesh->drawSubMesh(groupIdx);
+        }
+        if (bound && skeletonUploaded) bound->uniform("bIsSkeletal", (uint32_t)false);
+    }
 
     if (LE3GetVisualDebug().getDrawDebugSkeletons()) drawDebugSkeleton(boneMatrices);
 }

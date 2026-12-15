@@ -1,6 +1,8 @@
 #include "graphics/le3_geometry.h"
 using namespace le3;
 
+#include <cstdint>
+
 #ifdef __linux__
 #include <GL/glew.h>
 #else
@@ -35,6 +37,7 @@ LE3Mesh<LE3VertexType>::~LE3Mesh() {
 
 template<typename LE3VertexType>
 void LE3Mesh<LE3VertexType>::loadMeshData(std::vector<LE3VertexType>& data, std::vector<uint32_t>& indices) {
+    m_materialGroups.clear();
     buildColliderInfo(data);
     if (LE3EngineSystems::instance().isHeadless()) return; // Allow loading meshes also in headless mode
     m_bIndexed = indices.size() != 0;
@@ -144,6 +147,20 @@ void LE3Mesh<LE3VertexType>::draw(int mode) {
     glBindVertexArray(m_vao);
     if (m_bIndexed) glDrawElements(mode, m_count, GL_UNSIGNED_INT, NULL);
     else glDrawArrays(mode, 0, m_count);
+}
+
+template<typename LE3VertexType>
+void LE3Mesh<LE3VertexType>::drawSubMesh(size_t groupIndex) {
+    if (groupIndex >= m_materialGroups.size()) return;
+    const LE3MeshMaterialGroup& group = m_materialGroups[groupIndex];
+    if (group.indexCount == 0) return;
+    glBindVertexArray(m_vao);
+    if (m_bIndexed) {
+        glDrawElements(GL_TRIANGLES, group.indexCount, GL_UNSIGNED_INT,
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(group.indexOffset) * sizeof(uint32_t)));
+    } else {
+        glDrawArrays(GL_TRIANGLES, group.indexOffset, group.indexCount);
+    }
 }
 
 

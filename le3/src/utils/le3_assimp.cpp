@@ -2,6 +2,7 @@
 using namespace le3;
 
 #include <stdexcept>
+#include <cstdint>
 
 #ifdef __linux__
 #include <GL/glew.h>
@@ -12,18 +13,88 @@ using namespace le3;
 #include <assimp/Importer.hpp>
 #include <assimp/scene.h>
 #include <assimp/postprocess.h>
+#include <assimp/material.h>
 
 #include "core/le3_engine_systems.h"
 
 #include <fmt/core.h>
 #include <fmt/format.h>
 
-void AssimpSceneToVertexBuffer(std::vector<LE3Vertex>& buffer, std::vector<GLuint>& indices, aiNode* node, const aiScene* scene);
+struct LE3AssimpIndexRange {
+    unsigned int materialIndex;
+    std::string materialName;
+    uint32_t indexOffset;
+    uint32_t indexCount;
+};
+
+void AssimpSceneToVertexBuffer(std::vector<LE3Vertex>& buffer, std::vector<GLuint>& indices, std::vector<LE3AssimpIndexRange>& ranges, aiNode* node, const aiScene* scene);
 void AssimpSceneToPointCloud(std::vector<glm::vec3>& points, std::vector<glm::vec3>& normals, std::vector<glm::vec3>& colors, aiNode* node, const aiScene* scene);
-void AssimpSkeletalSceneToVertexBuffer(std::vector<LE3VertexSkeletal>& buffer, std::vector<GLuint>& indices, LE3Skeleton& skeleton, aiNode* node, const aiScene* scene);
+void AssimpSkeletalSceneToVertexBuffer(std::vector<LE3VertexSkeletal>& buffer, std::vector<GLuint>& indices, std::vector<LE3AssimpIndexRange>& ranges, LE3Skeleton& skeleton, aiNode* node, const aiScene* scene);
 void AssimpGetNodeVector(aiNode* node, std::vector<aiNode*>& nodes);
 void AssimpSkeletonHierarchy(LE3Skeleton& skeleton, std::vector<aiNode*> nodes);
 void AssimpSkeletalAddBoneWeights(aiMesh* mesh, LE3Skeleton& skeleton, std::vector<LE3VertexSkeletal>& vertices, int buffer_offset);
+
+std::string AssimpMaterialName(const aiScene* scene, unsigned int materialIndex) {
+    if (!scene->mMaterials || materialIndex >= scene->mNumMaterials) return "";
+    aiString name;
+    if (scene->mMaterials[materialIndex]->Get(AI_MATKEY_NAME, name) == aiReturn_SUCCESS)
+        return std::string(name.C_Str());
+    return "";
+}
+
+void AssimpAppendMaterialRange(std::vector<LE3AssimpIndexRange>& ranges, const aiScene* scene, aiMesh* mesh, uint32_t indexOffset, uint32_t indexCount) {
+    if (indexCount == 0) return;
+    LE3AssimpIndexRange range;
+    range.materialIndex = mesh->mMaterialIndex;
+    range.materialName = AssimpMaterialName(scene, mesh->mMaterialIndex);
+    range.indexOffset = indexOffset;
+    range.indexCount = indexCount;
+    ranges.push_back(range);
+}
+
+// Pack indices so each mMaterialIndex is one contiguous range, in first-seen order.
+// A single material keeps the original index order.
+std::vector<LE3MeshMaterialGroup> AssimpBuildMaterialGroups(std::vector<GLuint>& indices, const std::vector<LE3AssimpIndexRange>& ranges) {
+    std::vector<LE3MeshMaterialGroup> groups;
+    if (ranges.empty()) return groups;
+
+    std::vector<unsigned int> order;
+    order.reserve(ranges.size());
+    for (const auto& range : ranges) {
+        bool seen = false;
+        for (unsigned int materialIndex : order) {
+            if (materialIndex == range.materialIndex) { seen = true; break; }
+        }
+        if (!seen) order.push_back(range.materialIndex);
+    }
+
+    if (order.size() == 1) {
+        LE3MeshMaterialGroup group;
+        group.indexOffset = 0;
+        group.indexCount = (uint32_t)indices.size();
+        group.materialName = ranges[0].materialName;
+        groups.push_back(group);
+        return groups;
+    }
+
+    std::vector<GLuint> regrouped;
+    regrouped.reserve(indices.size());
+    for (unsigned int materialIndex : order) {
+        LE3MeshMaterialGroup group;
+        group.indexOffset = (uint32_t)regrouped.size();
+        for (const auto& range : ranges) {
+            if (range.materialIndex != materialIndex) continue;
+            if (group.materialName.empty()) group.materialName = range.materialName;
+            regrouped.insert(regrouped.end(),
+                indices.begin() + range.indexOffset,
+                indices.begin() + range.indexOffset + range.indexCount);
+        }
+        group.indexCount = (uint32_t)regrouped.size() - group.indexOffset;
+        if (group.indexCount > 0) groups.push_back(group);
+    }
+    indices.swap(regrouped);
+    return groups;
+}
 
 void _DBG_SkeletalPrint(LE3Skeleton& skeleton);
 void _DBG_aiScenePrint(const aiScene* scene);
@@ -54,11 +125,14 @@ std::shared_ptr<LE3StaticMesh> LE3AssetManager::loadStaticMesh(std::string filen
     if (!scene) throw std::runtime_error(fmt::format("Could not load static mesh: {}\n{}", filename, importer.GetErrorString()));
 
     std::vector<LE3Vertex> buffer;
-    std::vector<GLuint> indices; 
-    LE3StaticMeshPtr mesh;
-    AssimpSceneToVertexBuffer(buffer, indices, scene->mRootNode, scene);
+    std::vector<GLuint> indices;
+    std::vector<LE3AssimpIndexRange> ranges;
+    AssimpSceneToVertexBuffer(buffer, indices, ranges, scene->mRootNode, scene);
+    auto groups = AssimpBuildMaterialGroups(indices, ranges);
 
-    return std::make_shared<LE3StaticMesh>(buffer, indices, keepData);
+    auto mesh = std::make_shared<LE3StaticMesh>(buffer, indices, keepData);
+    mesh->setMaterialGroups(std::move(groups));
+    return mesh;
 }
 
 void LE3AssetManager::reloadStaticMesh(std::shared_ptr<LE3StaticMesh> mesh, std::string filename, bool keepData) {
@@ -74,9 +148,12 @@ void LE3AssetManager::reloadStaticMesh(std::shared_ptr<LE3StaticMesh> mesh, std:
     if (!scene) throw std::runtime_error(fmt::format("Could not load static mesh: {}\n{}", filename, importer.GetErrorString()));
 
     std::vector<LE3Vertex> buffer;
-    std::vector<GLuint> indices; 
-    AssimpSceneToVertexBuffer(buffer, indices, scene->mRootNode, scene);
+    std::vector<GLuint> indices;
+    std::vector<LE3AssimpIndexRange> ranges;
+    AssimpSceneToVertexBuffer(buffer, indices, ranges, scene->mRootNode, scene);
+    auto groups = AssimpBuildMaterialGroups(indices, ranges);
     mesh->loadMeshData(buffer, indices);
+    mesh->setMaterialGroups(std::move(groups));
     // TODO: Handle also keepData
 }
 
@@ -111,11 +188,13 @@ std::shared_ptr<LE3SkeletalMesh> LE3AssetManager::loadSkeletalMesh(std::string m
 
     std::vector<LE3VertexSkeletal> buffer;
     std::vector<GLuint> indices;
+    std::vector<LE3AssimpIndexRange> ranges;
 
     LE3Skeleton skeleton;
     skeleton.m_globalInverseTransform = glm::inverse(aiMatrix4x4toGLM(scene->mRootNode->mTransformation));
 
-    AssimpSkeletalSceneToVertexBuffer(buffer, indices, skeleton, scene->mRootNode, scene);
+    AssimpSkeletalSceneToVertexBuffer(buffer, indices, ranges, skeleton, scene->mRootNode, scene);
+    auto groups = AssimpBuildMaterialGroups(indices, ranges);
 
     std::vector<aiNode*> nodes;
     AssimpGetNodeVector(scene->mRootNode, nodes);
@@ -126,6 +205,7 @@ std::shared_ptr<LE3SkeletalMesh> LE3AssetManager::loadSkeletalMesh(std::string m
 
     std::shared_ptr<LE3SkeletalMesh> mesh = std::make_shared<LE3SkeletalMesh>(buffer, indices);
     mesh->setSkeleton(skeleton);
+    mesh->setMaterialGroups(std::move(groups));
     return mesh;
 }
 
@@ -144,23 +224,26 @@ void LE3AssetManager::reloadSkeletalMesh(std::shared_ptr<LE3SkeletalMesh> mesh, 
 
     std::vector<LE3VertexSkeletal> buffer;
     std::vector<GLuint> indices;
+    std::vector<LE3AssimpIndexRange> ranges;
 
     LE3Skeleton skeleton;
     skeleton.m_globalInverseTransform = glm::inverse(aiMatrix4x4toGLM(scene->mRootNode->mTransformation));
 
-    AssimpSkeletalSceneToVertexBuffer(buffer, indices, skeleton, scene->mRootNode, scene);
+    AssimpSkeletalSceneToVertexBuffer(buffer, indices, ranges, skeleton, scene->mRootNode, scene);
+    auto groups = AssimpBuildMaterialGroups(indices, ranges);
 
     std::vector<aiNode*> nodes;
     AssimpGetNodeVector(scene->mRootNode, nodes);
     AssimpSkeletonHierarchy(skeleton, nodes);
     mesh->loadMeshData(buffer, indices);
     mesh->setSkeleton(skeleton);
+    mesh->setMaterialGroups(std::move(groups));
     mesh->getAnimationTracks().clear();
 }
 
 // -----------------------------------------------------------------------------
 
-void AssimpSceneToVertexBuffer(std::vector<LE3Vertex>& buffer, std::vector<GLuint>& indices, aiNode* node, const aiScene* scene) {
+void AssimpSceneToVertexBuffer(std::vector<LE3Vertex>& buffer, std::vector<GLuint>& indices, std::vector<LE3AssimpIndexRange>& ranges, aiNode* node, const aiScene* scene) {
     for (unsigned int i = 0; i < node->mNumMeshes; ++i)
     {
         aiMesh* mesh = scene->mMeshes[node->mMeshes[i]];
@@ -194,16 +277,18 @@ void AssimpSceneToVertexBuffer(std::vector<LE3Vertex>& buffer, std::vector<GLuin
             }
             buffer.push_back(vertex);
         }
+        uint32_t indexOffset = (uint32_t)indices.size();
         for (unsigned int j = 0; j < mesh->mNumFaces; ++j)
         {
             aiFace face = mesh->mFaces[j];
             for (unsigned int k = 0; k < face.mNumIndices; ++k)
                 indices.push_back(buffer.size() - mesh->mNumVertices + face.mIndices[k]);
         }
+        AssimpAppendMaterialRange(ranges, scene, mesh, indexOffset, (uint32_t)indices.size() - indexOffset);
     }
 
     for (unsigned int i = 0; i < node->mNumChildren; ++i)
-        AssimpSceneToVertexBuffer(buffer, indices, node->mChildren[i], scene);
+        AssimpSceneToVertexBuffer(buffer, indices, ranges, node->mChildren[i], scene);
 }
 
 void AssimpSceneToPointCloud(std::vector<glm::vec3>& points, std::vector<glm::vec3>& normals, std::vector<glm::vec3>& colors, aiNode* node, const aiScene* scene) {
@@ -243,7 +328,7 @@ void AssimpSceneToPointCloud(std::vector<glm::vec3>& points, std::vector<glm::ve
 }
 
 
-void AssimpSkeletalSceneToVertexBuffer(std::vector<LE3VertexSkeletal>& buffer, std::vector<GLuint>& indices, LE3Skeleton& skeleton, aiNode* node, const aiScene* scene)
+void AssimpSkeletalSceneToVertexBuffer(std::vector<LE3VertexSkeletal>& buffer, std::vector<GLuint>& indices, std::vector<LE3AssimpIndexRange>& ranges, LE3Skeleton& skeleton, aiNode* node, const aiScene* scene)
 {
     for (unsigned int i = 0; i < node->mNumMeshes; ++i)
     {
@@ -278,12 +363,14 @@ void AssimpSkeletalSceneToVertexBuffer(std::vector<LE3VertexSkeletal>& buffer, s
                 vertex.bones2[k] = -1;
             buffer.push_back(vertex);
         }
+        uint32_t indexOffset = (uint32_t)indices.size();
         for (unsigned int j = 0; j < mesh->mNumFaces; ++j)
         {
             aiFace face = mesh->mFaces[j];
             for (unsigned int k = 0; k < face.mNumIndices; ++k)
                 indices.push_back(buffer.size() - mesh->mNumVertices + face.mIndices[k]);
         }
+        AssimpAppendMaterialRange(ranges, scene, mesh, indexOffset, (uint32_t)indices.size() - indexOffset);
         for (unsigned int j = 0; j < mesh->mNumBones; ++j)
         {
             aiBone* bone = mesh->mBones[j];
@@ -297,7 +384,7 @@ void AssimpSkeletalSceneToVertexBuffer(std::vector<LE3VertexSkeletal>& buffer, s
 
 
     for (unsigned int i = 0; i < node->mNumChildren; ++i)
-        AssimpSkeletalSceneToVertexBuffer(buffer, indices, skeleton, node->mChildren[i], scene);
+        AssimpSkeletalSceneToVertexBuffer(buffer, indices, ranges, skeleton, node->mChildren[i], scene);
 }
 
 void AssimpSkeletalAddBoneWeights(aiMesh* mesh, LE3Skeleton& skeleton, std::vector<LE3VertexSkeletal>& vertices, int buffer_offset)

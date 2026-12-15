@@ -12,6 +12,13 @@
 namespace le3 {
     constexpr int MAX_BONES_PER_VERTEX = 8;
 
+    // Contiguous index range (element counts, not bytes) sharing one imported material name.
+    struct LE3MeshMaterialGroup {
+        uint32_t indexOffset = 0;
+        uint32_t indexCount = 0;
+        std::string materialName;
+    };
+
     // Vertex struct with 3 floats for position
     struct LE3Vertex3p {
         float position[3]; // location = 0
@@ -70,6 +77,7 @@ namespace le3 {
         void drawTriangles();
         void drawLines();
         void drawPoints(float pointSize);
+        void drawSubMesh(size_t groupIndex);
 
         LE3Skeleton& getSkeleton() { return m_skeleton; }
         void setSkeleton(LE3Skeleton skeleton) { m_skeleton = skeleton; }
@@ -90,6 +98,9 @@ namespace le3 {
 
         void loadMeshData(std::vector<LE3VertexType>& data, std::vector<uint32_t>& indices);
 
+        void setMaterialGroups(std::vector<LE3MeshMaterialGroup> groups) { m_materialGroups = std::move(groups); }
+        const std::vector<LE3MeshMaterialGroup>& getMaterialGroups() const { return m_materialGroups; }
+
         LE3ColliderInfo getColliderInfo() { return m_colliderInfo; }
         LE3ColliderType getColliderType() { return m_colliderInfo.colliderType; }
         void setColliderType(LE3ColliderType type) { m_colliderInfo.colliderType = type; }
@@ -98,6 +109,7 @@ namespace le3 {
         uint32_t m_vao = -1, m_vbo = -1, m_ibo = -1, m_count;
         bool m_bIndexed;
         std::string m_name;
+        std::vector<LE3MeshMaterialGroup> m_materialGroups;
 
         void draw(int mode);
 
