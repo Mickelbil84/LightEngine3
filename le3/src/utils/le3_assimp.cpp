@@ -3,6 +3,9 @@ using namespace le3;
 
 #include <stdexcept>
 #include <cstdint>
+#include <cctype>
+#include <cstring>
+#include <map>
 
 #ifdef __linux__
 #include <GL/glew.h>
@@ -96,6 +99,211 @@ std::vector<LE3MeshMaterialGroup> AssimpBuildMaterialGroups(std::vector<GLuint>&
     return groups;
 }
 
+// Maya often leaves the shader node named lambert4/phong1 while the diffuse
+// texture node carries the name the artist uses (M_Max_head).
+static bool IsDefaultDccShaderName(const std::string& name) {
+    std::string lower = name;
+    for (char& c : lower) c = (char)std::tolower((unsigned char)c);
+    const char* prefixes[] = { "lambert", "phonge", "phong", "blinn", "standardsurface", "aistandardsurface" };
+    for (const char* prefix : prefixes) {
+        size_t n = std::strlen(prefix);
+        if (lower.size() < n || lower.compare(0, n, prefix) != 0) continue;
+        bool trailingDigits = true;
+        for (size_t i = n; i < lower.size(); ++i) {
+            if (!std::isdigit((unsigned char)lower[i])) { trailingDigits = false; break; }
+        }
+        if (trailingDigits) return true;
+    }
+    return false;
+}
+
+static bool IsGenericTextureNodeName(const std::string& name) {
+    if (name.empty()) return true;
+    std::string lower = name;
+    for (char& c : lower) c = (char)std::tolower((unsigned char)c);
+    if (lower.compare(0, 4, "file") == 0) {
+        bool trailingDigits = true;
+        for (size_t i = 4; i < lower.size(); ++i) {
+            if (!std::isdigit((unsigned char)lower[i])) { trailingDigits = false; break; }
+        }
+        if (trailingDigits) return true;
+    }
+    if (lower.compare(0, 5, "map #") == 0) return true;
+    return false;
+}
+
+struct FbxProp {
+    bool isInt = false;
+    bool isString = false;
+    int64_t i = 0;
+    std::string s;
+};
+
+struct FbxReader {
+    const unsigned char* base = nullptr;
+    const unsigned char* cur = nullptr;
+    const unsigned char* end = nullptr;
+    bool ok = true;
+    bool use64 = true;
+    size_t sentinel = 25;
+
+    bool need(size_t n) {
+        if (!ok || cur + n > end) { ok = false; return false; }
+        return true;
+    }
+    template<typename T>
+    T get() {
+        T v{};
+        if (!need(sizeof(T))) return v;
+        std::memcpy(&v, cur, sizeof(T));
+        cur += sizeof(T);
+        return v;
+    }
+};
+
+static FbxProp ReadFbxProp(FbxReader& r) {
+    FbxProp prop;
+    if (!r.need(1)) return prop;
+    unsigned char type = *r.cur++;
+    auto skip = [&](size_t n) {
+        if (!r.need(n)) return;
+        r.cur += n;
+    };
+    switch (type) {
+        case 'Y': skip(2); break;
+        case 'C': skip(1); break;
+        case 'I': case 'F': skip(4); break;
+        case 'D': skip(8); break;
+        case 'L':
+            prop.isInt = true;
+            prop.i = r.get<int64_t>();
+            break;
+        case 'S': case 'R': {
+            uint32_t len = r.get<uint32_t>();
+            if (!r.ok || !r.need(len)) { r.ok = false; break; }
+            if (type == 'S') {
+                prop.isString = true;
+                prop.s.assign(reinterpret_cast<const char*>(r.cur), len);
+            }
+            r.cur += len;
+            break;
+        }
+        case 'b': case 'i': case 'l': case 'f': case 'd': {
+            r.get<uint32_t>();
+            r.get<uint32_t>();
+            uint32_t compressed = r.get<uint32_t>();
+            skip(compressed);
+            break;
+        }
+        default:
+            r.ok = false;
+            break;
+    }
+    return prop;
+}
+
+static std::string FbxNodeName(const std::string& raw) {
+    auto nul = raw.find('\0');
+    if (nul == std::string::npos) return raw;
+    return raw.substr(0, nul);
+}
+
+static bool ReadFbxNodeHeader(FbxReader& r, std::string& name, std::vector<FbxProp>& props, const unsigned char*& nodeEnd) {
+    uint64_t endOffset = 0, numProps = 0, propListLen = 0;
+    if (r.use64) {
+        endOffset = r.get<uint64_t>();
+        numProps = r.get<uint64_t>();
+        propListLen = r.get<uint64_t>();
+    } else {
+        endOffset = r.get<uint32_t>();
+        numProps = r.get<uint32_t>();
+        propListLen = r.get<uint32_t>();
+    }
+    (void)propListLen;
+    if (!r.ok) return false;
+    if (endOffset == 0) { name.clear(); nodeEnd = r.cur; return true; }
+    if (endOffset > (uint64_t)(r.end - r.base)) { r.ok = false; return false; }
+    nodeEnd = r.base + endOffset;
+    uint8_t nameLen = r.get<uint8_t>();
+    if (!r.ok || !r.need(nameLen)) { r.ok = false; return false; }
+    name.assign(reinterpret_cast<const char*>(r.cur), nameLen);
+    r.cur += nameLen;
+    props.clear();
+    for (uint64_t i = 0; i < numProps; ++i) {
+        props.push_back(ReadFbxProp(r));
+        if (!r.ok || r.cur > nodeEnd) { r.ok = false; return false; }
+    }
+    return true;
+}
+
+struct FbxDiffuseScan {
+    FbxReader reader;
+    std::map<int64_t, std::pair<std::string, std::string>> nodes;
+    std::map<std::string, std::string> diffuseByMaterial;
+};
+
+static void ScanFbxChildren(FbxDiffuseScan& scan, const unsigned char* parentEnd, bool collectObjects) {
+    while (scan.reader.ok && scan.reader.cur + scan.reader.sentinel <= parentEnd) {
+        std::string name;
+        std::vector<FbxProp> props;
+        const unsigned char* nodeEnd = nullptr;
+        if (!ReadFbxNodeHeader(scan.reader, name, props, nodeEnd)) return;
+        if (name.empty() && nodeEnd == scan.reader.cur) break;
+        if (!scan.reader.ok) return;
+        if (name == "Objects" || name == "Connections") {
+            ScanFbxChildren(scan, nodeEnd, name == "Objects");
+        } else if (collectObjects && (name == "Material" || name == "Texture") &&
+            props.size() >= 2 && props[0].isInt && props[1].isString) {
+            scan.nodes[props[0].i] = { name, FbxNodeName(props[1].s) };
+        } else if (!collectObjects && name == "C" && props.size() >= 4 &&
+            props[0].isString && props[0].s == "OP" && props[1].isInt && props[2].isInt &&
+            props[3].isString && props[3].s == "DiffuseColor") {
+            auto src = scan.nodes.find(props[1].i);
+            auto dst = scan.nodes.find(props[2].i);
+            if (src != scan.nodes.end() && dst != scan.nodes.end() &&
+                src->second.first == "Texture" && dst->second.first == "Material" &&
+                !scan.diffuseByMaterial.contains(dst->second.second)) {
+                scan.diffuseByMaterial[dst->second.second] = src->second.second;
+            }
+        }
+        if (scan.reader.cur > nodeEnd) { scan.reader.ok = false; return; }
+        scan.reader.cur = nodeEnd;
+    }
+}
+
+static std::map<std::string, std::string> FbxDiffuseTextureNames(const std::vector<char>& file) {
+    std::map<std::string, std::string> empty;
+    if (file.size() < 27) return empty;
+    if (std::memcmp(file.data(), "Kaydara FBX Binary", 18) != 0) return empty;
+
+    FbxDiffuseScan scan;
+    scan.reader.base = reinterpret_cast<const unsigned char*>(file.data());
+    scan.reader.cur = scan.reader.base + 23;
+    scan.reader.end = scan.reader.base + file.size();
+    uint32_t version = scan.reader.get<uint32_t>();
+    if (!scan.reader.ok) return empty;
+    scan.reader.use64 = version >= 7500;
+    scan.reader.sentinel = scan.reader.use64 ? 25 : 13;
+    ScanFbxChildren(scan, scan.reader.end, false);
+    if (!scan.reader.ok) return empty;
+    return scan.diffuseByMaterial;
+}
+
+static std::vector<LE3MeshMaterialGroup> AssimpFinalizeMaterialGroups(
+    std::vector<GLuint>& indices, const std::vector<LE3AssimpIndexRange>& ranges, const std::vector<char>& fileBytes)
+{
+    auto groups = AssimpBuildMaterialGroups(indices, ranges);
+    auto diffuseByMaterial = FbxDiffuseTextureNames(fileBytes);
+    if (diffuseByMaterial.empty()) return groups;
+    for (auto& group : groups) {
+        if (!IsDefaultDccShaderName(group.materialName)) continue;
+        auto it = diffuseByMaterial.find(group.materialName);
+        if (it == diffuseByMaterial.end() || IsGenericTextureNodeName(it->second)) continue;
+        group.materialName = it->second;
+    }
+    return groups;
+}
+
 void _DBG_SkeletalPrint(LE3Skeleton& skeleton);
 void _DBG_aiScenePrint(const aiScene* scene);
 
@@ -128,7 +336,7 @@ std::shared_ptr<LE3StaticMesh> LE3AssetManager::loadStaticMesh(std::string filen
     std::vector<GLuint> indices;
     std::vector<LE3AssimpIndexRange> ranges;
     AssimpSceneToVertexBuffer(buffer, indices, ranges, scene->mRootNode, scene);
-    auto groups = AssimpBuildMaterialGroups(indices, ranges);
+    auto groups = AssimpFinalizeMaterialGroups(indices, ranges, data.data);
 
     auto mesh = std::make_shared<LE3StaticMesh>(buffer, indices, keepData);
     mesh->setMaterialGroups(std::move(groups));
@@ -151,7 +359,7 @@ void LE3AssetManager::reloadStaticMesh(std::shared_ptr<LE3StaticMesh> mesh, std:
     std::vector<GLuint> indices;
     std::vector<LE3AssimpIndexRange> ranges;
     AssimpSceneToVertexBuffer(buffer, indices, ranges, scene->mRootNode, scene);
-    auto groups = AssimpBuildMaterialGroups(indices, ranges);
+    auto groups = AssimpFinalizeMaterialGroups(indices, ranges, data.data);
     mesh->loadMeshData(buffer, indices);
     mesh->setMaterialGroups(std::move(groups));
     // TODO: Handle also keepData
@@ -194,7 +402,7 @@ std::shared_ptr<LE3SkeletalMesh> LE3AssetManager::loadSkeletalMesh(std::string m
     skeleton.m_globalInverseTransform = glm::inverse(aiMatrix4x4toGLM(scene->mRootNode->mTransformation));
 
     AssimpSkeletalSceneToVertexBuffer(buffer, indices, ranges, skeleton, scene->mRootNode, scene);
-    auto groups = AssimpBuildMaterialGroups(indices, ranges);
+    auto groups = AssimpFinalizeMaterialGroups(indices, ranges, data.data);
 
     std::vector<aiNode*> nodes;
     AssimpGetNodeVector(scene->mRootNode, nodes);
@@ -230,7 +438,7 @@ void LE3AssetManager::reloadSkeletalMesh(std::shared_ptr<LE3SkeletalMesh> mesh, 
     skeleton.m_globalInverseTransform = glm::inverse(aiMatrix4x4toGLM(scene->mRootNode->mTransformation));
 
     AssimpSkeletalSceneToVertexBuffer(buffer, indices, ranges, skeleton, scene->mRootNode, scene);
-    auto groups = AssimpBuildMaterialGroups(indices, ranges);
+    auto groups = AssimpFinalizeMaterialGroups(indices, ranges, data.data);
 
     std::vector<aiNode*> nodes;
     AssimpGetNodeVector(scene->mRootNode, nodes);
