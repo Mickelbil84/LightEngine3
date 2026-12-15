@@ -75,6 +75,11 @@ uniform sampler2D ssaoTexture;
 
 out vec4 fColor;
 
+// Albedo is authored in sRGB. Decode it for lighting and encode the result once
+// on output. The framebuffer is not an sRGB target and GL_FRAMEBUFFER_SRGB is off,
+// so this pow is the only encode. Normal and specular maps stay linear.
+const float kSRGBGamma = 2.2;
+
 in vec2 texCoord;
 in vec3 posCoord;
 in vec4 dirLightPosCoord[MAX_DIRECTIONAL_LIGHTS];
@@ -140,7 +145,7 @@ vec3 calc_reflection(vec3 normal)
     uv *= vec2(0.1591549, 0.3183098);
     uv += 0.5;
 
-    return texture(material.cubemapTexture, uv).rgb;
+    return pow(texture(material.cubemapTexture, uv).rgb, vec3(kSRGBGamma));
 }
 
 vec3 calc_ambient_light(AmbientLight ambientLight)
@@ -199,13 +204,14 @@ vec3 calc_spot_light(SpotLight spotLight, vec3 normal, vec3 pos, vec4 posLightSp
 
 void main()
 {
-    // Diffuse color
+    // Diffuse color. The uniform is an sRGB artist color; the texture is stored
+    // as raw sRGB bytes (GL_RGB, not GL_SRGB), so both are decoded here.
     vec4 diffuseColor = material.diffuseColor;
-    float gamma = 2.2;
+    diffuseColor.rgb = pow(max(diffuseColor.rgb, vec3(0.0)), vec3(kSRGBGamma));
     if (material.bUseDiffuseTexture) {
         vec4 textureColor = texture(
             material.diffuseTexture, vec2(texCoord.x * material.tilingX, texCoord.y * material.tilingY));
-        textureColor.rgb = pow(textureColor.rgb, vec3(gamma));
+        textureColor.rgb = pow(max(textureColor.rgb, vec3(0.0)), vec3(kSRGBGamma));
         diffuseColor *= textureColor;
     }
 
@@ -246,7 +252,7 @@ void main()
 
     }
 
-    fColor = vec4(light, diffuseColor.a);
+    fColor = vec4(pow(max(light, vec3(0.0)), vec3(1.0 / kSRGBGamma)), diffuseColor.a);
 
     // fColor = diffuseColor;
     
